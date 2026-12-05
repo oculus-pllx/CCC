@@ -999,4 +999,7 @@ awk '/CCCENVLOADER/{f=!f; next} f' install/ccc-provision-workstation.sh > "$CCC_
 bash -n "$CCC_TEST_TMP/ccc-secrets-env.syntax"
 bash tests/shared-facts.test.sh
 
+require_file_contains install/ccc-provision-workstation.sh "ccc-usage-collect.timer"
+require_file_contains install/ccc-provision-workstation.sh "OnUnitActiveSec=5min"
+require_file_contains install/ccc-provision-workstation.sh "if [[ ! -e /etc/ccc/usage-alerts.conf ]]"
 echo "container-code-companion static checks passed"

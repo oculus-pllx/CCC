@@ -2395,6 +2395,37 @@ if [[ "${CCC_UPDATEABLE_ONLY:-0}" != "1" ]]; then
 fi
 git config --system safe.directory "*" 2>/dev/null || true
 
+install -m 0755 "$CONTAINER_CODE_COMPANION_SRC/install/ccc-usage-collect" /usr/local/bin/ccc-usage-collect
+install -d -o root -g "${CCC_SHARED_GROUP:-ccc}" -m 0755 /var/lib/ccc/usage
+if [[ ! -e /etc/ccc/usage-alerts.conf ]]; then
+  printf 'enabled=false\nfive_hour_used=75\nweekly_used=80\n' > /etc/ccc/usage-alerts.conf
+fi
+cat > /etc/systemd/system/ccc-usage-collect.service <<'USAGEUNIT'
+[Unit]
+Description=Collect CCC account usage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ccc-usage-collect
+NoNewPrivileges=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ccc/usage
+USAGEUNIT
+cat > /etc/systemd/system/ccc-usage-collect.timer <<'USAGETIMER'
+[Unit]
+Description=Refresh CCC account usage
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+USAGETIMER
+systemctl daemon-reload
+systemctl enable --now ccc-usage-collect.timer
+
 if [[ "${CCC_UPDATEABLE_ONLY:-0}" != "1" ]]; then
   echo "    Building Container Code Companion binary..."
   timeout 600 /usr/local/go/bin/go build \
