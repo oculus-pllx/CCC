@@ -1,0 +1,193 @@
+#!/usr/bin/python3 -I
+"""Collect only account usage windows from CCC-managed profiles."""
+import datetime as dt
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+STORE = Path('/var/lib/ccc/usage')
+WINDOWS = {300: 'five_hour', 10080: 'weekly'}
+MAX_RECORD = 2 * 1024 * 1024
+
+
+def managed_users():
+    accounts = pwd.getpwall()
+    try:
+        group = grp.getgrnam(os.getenv('CCC_SHARED_GROUP', 'ccc'))
+        names = set(group.gr_mem) | {p.pw_name for p in accounts if p.pw_gid == group.gr_gid}
+    except KeyError:
+        names = set()
+    return sorted(names or {p.pw_name for p in accounts if p.pw_uid >= 1000
+                            and not p.pw_shell.endswith(('nologin', 'false'))})
+
+
+def object_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
+def epoch(value):
+    if isinstance(value, str):
+        try:
+            value = dt.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    if type(value) in (int, float) and 0 < value < 253402300799:
+        return int(value)
+    return None
+
+
+def window(value, field, seen, now, minutes):
+    value = object_or_empty(value)
+    used, reset = value.get(field), epoch(value.get('resets_at'))
+    if type(used) not in (int, float) or not 0 <= used <= 100 or not reset:
+        return None
+    return {'used': None if reset <= now else round(used), 'resets_at': reset,
+            'stale': now-seen > {300:3600, 10080:86400}.get(minutes, minutes*60),
+            'note': 'reset since last reading' if reset <= now else None}
+
+
+def regular_open(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError('expected regular file')
+    return os.fdopen(fd, 'rb')
+
+
+def snapshot(path, now):
+    try:
+        with regular_open(path) as f:
+            data = object_or_empty(json.loads(f.read(16384)))
+    except (OSError, ValueError, RecursionError):
+        return None
+    seen = epoch(data.get('seen_at'))
+    if not seen:
+        return None
+    account = object_or_empty(data.get('account'))
+    identity = {k:v for k,v in account.items() if k in ('uuid','email','org') and isinstance(v,str)}
+    entry = {'account':identity or None, 'seen_at':seen,
+             'five_hour':window(data.get('five_hour'),'used',seen,now,300),
+             'weekly':window(data.get('seven_day'),'used',seen,now,10080)}
+    return entry if entry['five_hour'] or entry['weekly'] else None
+
+
+def read_claude(home, now):
+    return snapshot(home/'.cache/ccc/claude-usage.json', now)
+
+
+def reverse_records(f):
+    """Read from the tail, skipping oversized lines without buffering the log."""
+    pos = f.seek(0, os.SEEK_END)
+    tail = b''
+    while pos:
+        size = min(65536, pos)
+        pos -= size
+        f.seek(pos)
+        parts = f.read(size).split(b'\n')
+        last = parts.pop()
+        tail = last + tail if tail is not None and len(last)+len(tail) <= MAX_RECORD else None
+        if parts:
+            if tail:
+                yield tail
+            yield from reversed(parts[1:])
+            tail = parts[0]
+    if tail:
+        yield tail
+
+
+def codex_record(raw, now):
+    try:
+        event = object_or_empty(json.loads(raw))
+    except (ValueError, RecursionError):
+        return None
+    limits = object_or_empty(object_or_empty(event.get('payload')).get('rate_limits'))
+    seen = epoch(event.get('timestamp'))
+    if not limits or not seen or limits.get('limit_id') not in (None,'codex'):
+        return None
+    result = {'seen_at':seen, 'limit_id':'codex', 'five_hour':None, 'weekly':None,
+              'plan_type':limits.get('plan_type') if isinstance(limits.get('plan_type'), str) else None}
+    found = False
+    for field in ('primary','secondary'):
+        data = object_or_empty(limits.get(field))
+        minutes = data.get('window_minutes')
+        if type(minutes) is int and minutes > 0:
+            reading = window(data,'used_percent',seen,now,minutes)
+            if reading:
+                result[WINDOWS.get(minutes,str(minutes))] = reading
+                found = True
+    return result if found else None
+
+
+def read_codex(home, now):
+    files = []
+    for path in (home/'.codex/sessions').rglob('*.jsonl'):
+        try:
+            modified = path.lstat().st_mtime
+            if modified >= now-8*86400:
+                files.append((modified,path))
+        except OSError:
+            continue
+    for _, path in sorted(files, reverse=True):
+        try:
+            with regular_open(path) as f:
+                for raw in reverse_records(f):
+                    if b'"rate_limits"' in raw and (entry := codex_record(raw, now)):
+                        return entry
+        except OSError:
+            continue
+    return None
+
+
+def profile(home, now):
+    accounts = {}
+    for path in [home/'.cache/ccc/claude-usage.json', *(home/'.cache/ccc/accounts').glob('*.json')]:
+        entry = snapshot(path, now)
+        if entry:
+            key = (entry['account'] or {}).get('uuid')
+            if key not in accounts or accounts[key]['seen_at'] < entry['seen_at']:
+                accounts[key] = entry
+    return {'claude':list(accounts.values()), 'codex':read_codex(home,now)}
+
+
+def build_usage(users, now):
+    return {'generated_at':now, 'users':{name:profile(home, now) for name,home in users}}
+
+
+def write_atomic(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w') as f:
+        try:
+            json.dump(data, f, allow_nan=False)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.replace(f.name,path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def collect(now):
+    users = {}
+    for name in managed_users():
+        users[name] = {'claude':[], 'codex':None}
+        try:
+            p = pwd.getpwnam(name)
+            # Read untrusted home directories with only their owner's privileges.
+            output = subprocess.check_output(['/usr/bin/python3','-IB',__file__,'--profile',str(now)],
+                user=p.pw_uid, group=p.pw_gid, extra_groups=[], timeout=45, stderr=subprocess.DEVNULL)
+            users[name] = json.loads(output)
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+            print(f'Could not read usage for {name}', file=sys.stderr)
+    return {'generated_at':now,'users':users}
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--profile']:
+        print(json.dumps(profile(Path(pwd.getpwuid(os.getuid()).pw_dir), int(sys.argv[2]))))
+    else:
+        write_atomic(STORE/'usage.json', collect(int(time.time())), 0o644)
