@@ -1072,7 +1072,39 @@ GIT_BRANCH=""
 git rev-parse --is-inside-work-tree &>/dev/null 2>&1 && GIT_BRANCH=" ($(git branch --show-current 2>/dev/null || echo detached))"
 DIR=$(pwd | sed "s|^$HOME|~|")
 TIME=$(date +"%I:%M%p" | sed 's/^0//' | tr '[:upper:]' '[:lower:]')
-echo "${USER}@$(hostname -s):${DIR}${GIT_BRANCH} [${MODEL}${THINK}] [ctx:${CTX_PCT}%${CTX_WARN}] ${TIME}"
+USAGE=""
+snapshot=$(jq -ce --arg model "$MODEL" '
+  def window: if (.used_percentage | type) == "number" and (.resets_at | type) == "number"
+    then {used: ([0,.used_percentage,100] | sort | .[1] | round), resets_at: .resets_at}
+    else null end;
+  .rate_limits | {five_hour:(.five_hour|window),seven_day:(.seven_day|window)}
+  | select(.five_hour or .seven_day) | . + {seen_at:(now|floor),model:$model}
+' <<< "$INPUT" 2>/dev/null) || snapshot=""
+if [[ -n "$snapshot" ]]; then
+  USAGE=$(jq -r '
+    def window_label($name;$threshold): select(.) | $name + (.used|tostring) + "%" + (if .used >= $threshold then "!" else "" end);
+    " [" + ([ (.five_hour|window_label("5h:";75)), (.seven_day|window_label("wk:";80)) ] | join(" ")) + "]"
+  ' <<< "$snapshot") || USAGE=""
+  (
+    set -e
+    umask 077
+    account=$(jq -ce '.oauthAccount | select(.accountUuid | type == "string") |
+      {uuid:.accountUuid,email:.emailAddress,org:.organizationName} | with_entries(select(.value|type=="string"))' "$HOME/.claude.json") || account=null
+    dir="$HOME/.cache/ccc"
+    mkdir -p "$dir/accounts"
+    tmp=$(mktemp "$dir/.usage.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    jq --argjson account "$account" '. + {$account}' <<< "$snapshot" > "$tmp"
+    if [[ "$account" != null ]]; then
+      key=$(jq -r .uuid <<< "$account" | sha256sum | cut -d' ' -f1)
+      account_tmp=$(mktemp "$dir/accounts/.usage.XXXXXXXX")
+      cp "$tmp" "$account_tmp"
+      mv "$account_tmp" "$dir/accounts/$key.json"
+    fi
+    mv "$tmp" "$dir/claude-usage.json"
+  ) 2>/dev/null || :
+fi
+echo "${USER}@$(hostname -s):${DIR}${GIT_BRANCH} [${MODEL}${THINK}] [ctx:${CTX_PCT}%${CTX_WARN}]${USAGE} ${TIME}"
 CLAUDESTATUSLINE
   chmod +x "$CCC_HOME/.claude/bin/statusline-command.sh"
   chown_if_root "$CCC_USER:$CCC_USER" "$CCC_HOME/.claude/bin/statusline-command.sh"
