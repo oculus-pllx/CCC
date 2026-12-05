@@ -68,6 +68,18 @@ class UsageTests(unittest.TestCase):
         self.assertEqual({a['account']['uuid'] for a in data}, {'one','two'})
         self.assertNotIn('PRIVATE', str(data))
 
+    def test_claude_window_age_and_reset(self):
+        cache = self.home / '.cache/ccc'
+        cache.mkdir(parents=True)
+        data = {'seen_at': NOW, 'five_hour': {'used':18,'resets_at':NOW+1,'seen_at':NOW-7200},
+                'seven_day': {'used':94,'resets_at':NOW-1}}
+        (cache/'claude-usage.json').write_text(json.dumps(data))
+        result = collector.read_claude(self.home,NOW)
+        self.assertFalse(result['five_hour']['stale'])
+        self.assertEqual(result['five_hour']['seen_at'],NOW-7200)
+        self.assertTrue(result['weekly']['stale'])
+        self.assertIsNone(result['weekly']['used'])
+
     def test_never_reads_auth_json(self):
         self.record()
         (self.home/'.codex/auth.json').write_text('PRIVATE')

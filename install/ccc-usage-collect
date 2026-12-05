@@ -66,25 +66,110 @@ def regular_open(path):
     return os.fdopen(fd, 'rb')
 
 
-def snapshot(path, now):
+def load_snapshot(path):
     try:
         with regular_open(path) as f:
-            data = object_or_empty(json.loads(f.read(16384)))
+            return object_or_empty(json.loads(f.read(16384)))
     except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def response_time(value):
+    if isinstance(value, str):
+        try:
+            value = dt.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    return value if epoch(value) is not None else None
+
+
+def claude_window(raw, seen):
+    raw = object_or_empty(raw)
+    used, reset = raw.get('used'), epoch(raw.get('resets_at'))
+    if type(used) not in (int, float) or not 0 <= used <= 100 or not reset:
         return None
-    seen = epoch(data.get('seen_at'))
+    response = response_time(raw.get('response_timestamp'))
+    return {'used':round(used), 'resets_at':reset, 'response_timestamp':response,
+            'seen_at':epoch(response) or epoch(raw.get('seen_at')) or seen}
+
+
+def newer_window(old, new):
+    if not old or not new:
+        return old or new
+    old_time, new_time = old['response_timestamp'], new['response_timestamp']
+    if old_time and new_time and old_time != new_time:
+        return new if new_time > old_time else old
+    # Repaint time has no bearing on which API observation is newer.
+    def rank(w):
+        return w['resets_at'], w['used'], bool(w['response_timestamp']), -w['seen_at']
+    return max((old,new), key=rank)
+
+
+def normalize_snapshot(raw):
+    seen = epoch(raw.get('seen_at'))
     if not seen:
-        return None
-    account = object_or_empty(data.get('account'))
+        return {}
+    account = object_or_empty(raw.get('account'))
     identity = {k:v for k,v in account.items() if k in ('uuid','email','org') and isinstance(v,str)}
-    entry = {'account':identity or None, 'seen_at':seen,
-             'five_hour':window(data.get('five_hour'),'used',seen,now,300),
-             'weekly':window(data.get('seven_day'),'used',seen,now,10080)}
-    return entry if entry['five_hour'] or entry['weekly'] else None
+    result = {'account':identity or None, 'model':raw.get('model') if isinstance(raw.get('model'),str) else ''}
+    for kind in ('five_hour','seven_day'):
+        result[kind] = claude_window(raw.get(kind), seen)
+    return result if result['five_hour'] or result['seven_day'] else {}
+
+
+def account_id(data):
+    return (data.get('account') or {}).get('uuid')
+
+
+def merge_snapshot(old, incoming):
+    result = incoming.copy()
+    for kind in ('five_hour','seven_day'):
+        result[kind] = newer_window(old.get(kind),incoming[kind])
+    result['seen_at'] = max(result[k]['seen_at'] for k in ('five_hour','seven_day') if result[k])
+    return result
+
+
+def save_claude(home, raw):
+    incoming = normalize_snapshot(raw)
+    if not incoming:
+        return {}
+    incoming = merge_snapshot({},incoming)
+    cache = home/'.cache/ccc'
+    accounts = cache/'accounts'
+    accounts.mkdir(mode=0o700,parents=True,exist_ok=True)
+    latest = cache/'claude-usage.json'
+    uuid = account_id(incoming)
+    key = hashlib.sha256((uuid+'\n').encode()).hexdigest() if uuid else 'unknown'
+    archive = accounts/(key+'.json')
+    with (cache/'usage.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        for path in (archive,latest):
+            old = normalize_snapshot(load_snapshot(path))
+            if account_id(old) == uuid:
+                incoming = merge_snapshot(old,incoming)
+        write_atomic(archive,incoming,0o600)
+        write_atomic(latest,incoming,0o600)
+    return incoming
+
+
+def claude_entry(data, now):
+    if not data:
+        return None
+    entry = {'account':data['account'], 'seen_at':data['seen_at']}
+    for kind, source in [('five_hour','five_hour'),('weekly','seven_day')]:
+        value = data[source]
+        entry[kind] = None
+        if value:
+            expired = value['resets_at'] <= now
+            entry[kind] = {'used':None if expired else value['used'], 'resets_at':value['resets_at'],
+                           'seen_at':value['seen_at'], 'stale':expired,
+                           'note':'reset since last reading' if expired else None}
+    return entry
 
 
 def read_claude(home, now):
-    return snapshot(home/'.cache/ccc/claude-usage.json', now)
+    data = normalize_snapshot(load_snapshot(home/'.cache/ccc/claude-usage.json'))
+    return claude_entry(merge_snapshot({},data),now) if data else None
 
 
 def reverse_records(f):
@@ -153,12 +238,11 @@ def read_codex(home, now):
 def profile(home, now):
     accounts = {}
     for path in [home/'.cache/ccc/claude-usage.json', *(home/'.cache/ccc/accounts').glob('*.json')]:
-        entry = snapshot(path, now)
-        if entry:
-            key = (entry['account'] or {}).get('uuid')
-            if key not in accounts or accounts[key]['seen_at'] < entry['seen_at']:
-                accounts[key] = entry
-    return {'claude':list(accounts.values()), 'codex':read_codex(home,now)}
+        data = normalize_snapshot(load_snapshot(path))
+        if data:
+            key = account_id(data)
+            accounts[key] = merge_snapshot(accounts.get(key,{}),data)
+    return {'claude':[claude_entry(data,now) for data in accounts.values()], 'codex':read_codex(home,now)}
 
 
 def build_usage(users, now):
@@ -295,7 +379,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--conf', type=Path, default=Path('/etc/ccc/usage-alerts.conf'))
     parser.add_argument('--profile', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--save-claude', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.save_claude:
+        print(json.dumps(save_claude(Path.home(),json.load(sys.stdin))))
+        return
     if args.profile:
         print(json.dumps(profile(Path(pwd.getpwuid(os.getuid()).pw_dir), args.profile)))
         return
