@@ -73,11 +73,10 @@ const easternTime = new Intl.DateTimeFormat('en-US', {
   timeZone:'America/New_York', weekday:'short', hour:'numeric', minute:'2-digit'
 });
 
-function usageLevel(reading, kind) {
-  if (!reading || reading.used == null) return 'none';
-  if (reading.stale) return 'stale';
-  const threshold = {five_hour:75, weekly:80}[kind];
-  return reading.used >= threshold ? 'low' : 'ok';
+function usageLevel(reading) {
+  if (!Number.isFinite(reading?.used)) return 'none';
+  if (reading.used >= 90) return 'critical';
+  return reading.used >= 50 ? 'high' : 'ok';
 }
 
 function readingAge(seen, now) {
@@ -85,12 +84,12 @@ function readingAge(seen, now) {
   return minutes < 60 ? minutes + ' min ago' : Math.floor(minutes / 60) + ' h ago';
 }
 
-function currentReading(entry, kind, now) {
+function currentReading(entry, kind, now, provider) {
   const window = entry?.[kind];
   if (!window) return null;
-  const seen = entry.seen_at ?? window.seen_at;
+  const seen = provider === 'claude' ? window.seen_at ?? entry.seen_at : entry.seen_at ?? window.seen_at;
   const maxAge = {five_hour:3600, weekly:86400}[kind] ?? Number(kind)*60;
-  return {...window, seen_at:seen, stale:window.stale || now-seen > maxAge,
+  return {...window, seen_at:seen, stale:provider === 'claude' ? window.resets_at <= now : window.stale || now-seen > maxAge,
     used:window.resets_at <= now ? null : window.used};
 }
 
@@ -98,41 +97,34 @@ function eastern(epoch) {
   return easternTime.format(epoch * 1000).replace(',', '') + ' ET';
 }
 
-function formatUsageCell(reading, now) {
-  if (!reading) return 'no data';
-  const age = readingAge(reading.seen_at, now);
-  if (reading.used == null || reading.resets_at <= now) return 'reset since last reading · ' + age;
-  return (reading.stale ? 'stale · ' : '') + reading.used + '% used · resets ' + eastern(reading.resets_at) + ' · ' + age;
-}
-
 function usageKinds(entry) {
   return ['five_hour','weekly', ...Object.keys(entry || {}).filter(key => /^\d+$/.test(key))];
 }
 
-function miniProvider(entry, now) {
-  const parts = [];
-  for (const kind of usageKinds(entry)) {
-    const reading = currentReading(entry,kind,now);
-    if (!reading) continue;
-    const label = {five_hour:'5h', weekly:'wk'}[kind] || kind + 'm';
-    const level = usageLevel(reading,kind);
-    const amount = reading.used == null ? 'reset' : reading.used + '%';
-    parts.push(label + ' ' + amount + (['low','stale'].includes(level) ? ' '+level : ''));
-  }
-  return parts.length ? parts.join(' · ') + ' (' + readingAge(entry.seen_at ?? entry.weekly?.seen_at ?? entry.five_hour?.seen_at,now) + ')' : 'no data';
+function usageMeter(entry, kind, now, provider) {
+  const reading = currentReading(entry, kind, now, provider);
+  if (!reading) return '<span>no data</span>';
+  const age = readingAge(reading.seen_at, now);
+  if (reading.used == null) return '<span>stale · reset since last reading · ' + age + '</span>';
+  const level = usageLevel(reading);
+  const label = {ok:'OK', high:'High', critical:'Critical'}[level];
+  return `<div class="usage-meter usage-${level}">
+    <progress max="100" value="${reading.used}" aria-label="Percent used"></progress>
+    <div><strong>${reading.used}% used · ${label}</strong>
+      <small>${reading.stale ? 'stale · ' : ''}resets ${eastern(reading.resets_at)} · ${age}</small></div>
+  </div>`;
 }
 
-function formatUsageMiniLine(name, entry, now) {
-  const claude = entry.claude.map(row => [row.account?.email || row.account?.uuid, miniProvider(row,now)].filter(Boolean).join(' '));
-  return name + '  Claude ' + (claude.join(' / ') || 'no data') + ' | Codex ' + miniProvider(entry.codex,now);
-}
-
-function usageCell(entry,kind,now) {
-  const reading = currentReading(entry,kind,now);
-  const level = usageLevel(reading,kind);
-  const bar = Number.isFinite(reading?.used) ? `<progress aria-label="Percent used" max="100" value="${reading.used}"></progress>` : '';
-  const label = {ok:'normal · ',low:'low · '}[level] || '';
-  return `<td class="usage-${level}">${label}${formatUsageCell(reading,now)}${bar}</td>`;
+function miniProvider(provider, entry, now) {
+  const name = provider === 'claude' ? 'Claude' : 'Codex';
+  const identity = entry?.account?.email || entry?.account?.uuid || entry?.plan_type || '';
+  const title = '<h4>' + name + (identity ? ' · ' + escapeHTML(identity) : '') + '</h4>';
+  if (!entry) return title + '<span>no data</span>';
+  const rows = usageKinds(entry).map(kind => {
+    const label = {five_hour:'5h',weekly:'Week'}[kind] || kind+'m';
+    return '<dt>'+label+'</dt><dd>'+usageMeter(entry,kind,now,provider)+'</dd>';
+  });
+  return title + '<dl class="usage-windows">'+rows.join('')+'</dl>';
 }
 
 function usageMarkup(data, mini, now) {
@@ -141,21 +133,23 @@ function usageMarkup(data, mini, now) {
   let content;
   if (mini) {
     content = entries.map(([name,entry]) => {
-      const line = formatUsageMiniLine(name,entry,now);
-      return '<p class="mini-line">' + escapeHTML(line).replace(/\b(low|stale)\b/g,'<strong class="usage-$1">$1</strong>') + '</p>';
+      const accounts = entry.claude.length ? entry.claude : [null];
+      return '<section class="usage-profile"><h3>'+escapeHTML(name)+'</h3>'+
+        accounts.map(row => miniProvider('claude',row,now)).join('')+
+        miniProvider('codex',entry.codex,now)+'</section>';
     }).join('');
   } else {
     const kinds = [...new Set(entries.flatMap(([,entry]) => usageKinds(entry.codex)))];
     const rows = entries.flatMap(([name,entry]) => (entry.claude.length ? entry.claude : [null]).map(row => {
       const identity = [row?.account?.email || row?.account?.uuid,row?.account?.org,entry.codex?.plan_type].filter(Boolean).map(escapeHTML).join(' · ');
       return '<tr><th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>'+
-        ['five_hour','weekly'].map(k => usageCell(row,k,now)).join('')+
-        kinds.map(k => usageCell(entry.codex,k,now)).join('')+'</tr>';
+        ['five_hour','weekly'].map(k => '<td>'+usageMeter(row,k,now,'claude')+'</td>').join('')+
+        kinds.map(k => '<td>'+usageMeter(entry.codex,k,now,'codex')+'</td>').join('')+'</tr>';
     }));
     const headers = ['Profile','Claude 5h','Claude week',...kinds.map(k => 'Codex '+({five_hour:'5h', weekly:'week'}[k] || k+'m'))];
     content = '<div class="usage-scroll"><table class="usage-table"><thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
   }
-  return '<p>'+updated+'</p>'+content;
+  return '<div class="usage-readings"><p>'+updated+'</p>'+content+'</div>';
 }
 
 async function refreshUsage() {

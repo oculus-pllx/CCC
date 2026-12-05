@@ -7,20 +7,38 @@ const source = fs.readFileSync('container-code-companion/web/app.js','utf8').spl
 vm.runInNewContext(source, ctx);
 const now = 1796893200 - 1800;
 const window = {seen_at:now-720, used:71, resets_at:1796893200};
-assert.match(ctx.formatUsageCell(window,now), /71% used · resets Thu 4:00 AM ET · 12 min ago/);
-assert.equal(ctx.formatUsageCell(null,now), 'no data');
-assert.match(ctx.formatUsageCell({...window, stale:true},now), /stale/);
-assert.match(ctx.formatUsageCell(window,1796893200), /reset since last reading/);
-assert.equal(ctx.usageLevel({...window,used:75},'five_hour'), 'low');
-assert.equal(ctx.usageLevel({...window,used:79},'weekly'), 'ok');
-assert.equal(ctx.usageLevel({...window,used:80},'weekly'), 'low');
-const line = ctx.formatUsageMiniLine('terminus',{claude:[{weekly:{...window,used:94}}],codex:null},now);
-assert.match(line,/terminus.*Claude.*94%.*low.*Codex.*no data/);
+assert.match(ctx.usageMeter({weekly:window},'weekly',now,'claude'), /71% used · High/);
+assert.match(ctx.usageMeter(null,'weekly',now,'claude'), /no data/);
+assert.match(ctx.usageMeter({weekly:{...window, stale:true}},'weekly',now,'codex'), /stale/);
+assert.match(ctx.usageMeter({weekly:window},'weekly',1796893200,'claude'), /reset since last reading/);
+for (const [used, band] of [[0,'ok'],[49,'ok'],[50,'high'],[89,'high'],[90,'critical'],[100,'critical']]) {
+  assert.equal(ctx.usageLevel({...window,used}), band, String(used));
+}
+assert.equal(ctx.usageLevel(null), 'none');
+assert.equal(ctx.usageLevel({...window,used:null}), 'none');
+assert.equal(ctx.usageLevel({...window,stale:true}), 'high');
+
+for (const mini of [false,true]) {
+  const entry = {seen_at:window.seen_at, five_hour:{...window,used:49}, weekly:{...window,used:90,stale:true}};
+  const markup = ctx.usageMarkup({users:{terminus:{claude:[entry],codex:entry}}},mini,now);
+  assert.equal((markup.match(/<progress /g)||[]).length,4);
+  for (const [used,label] of [[49,'OK'],[90,'Critical']]) {
+    assert.ok(markup.includes('value="'+used+'"'));
+    assert.match(markup,new RegExp(used+'% used[^<]*'+label));
+  }
+  assert.match(markup,/stale/i);
+  assert.match(markup,/resets Thu 4:00 AM ET/);
+  const empty = ctx.usageMarkup({users:{empty:{claude:[],codex:null}}},mini,now);
+  assert.match(empty,/no data/);
+  assert.doesNotMatch(empty,/<progress /);
+}
 
 const nowData = {generated_at:now, users:{'<test>':{claude:[{account:{email:'<account>'},seen_at:window.seen_at,weekly:window}],codex:null}}};
 assert.match(ctx.usageMarkup(nowData,false,now), /&lt;account&gt;/);
 assert.match(ctx.usageMarkup(nowData,true,now), /&lt;test&gt;/);
 assert.equal(ctx.currentReading({seen_at:now-3601,five_hour:window},'five_hour',now).stale,true);
+assert.equal(ctx.currentReading({seen_at:now-7200,five_hour:window},'five_hour',now,'claude').stale,false);
+assert.equal(ctx.currentReading({weekly:window},'weekly',1796893200,'claude').stale,true);
 const manifest = JSON.parse(fs.readFileSync('container-code-companion/web/usage-manifest.webmanifest','utf8'));
 assert.equal(manifest.scope,manifest.start_url);
 assert.equal(manifest.display,'standalone');
