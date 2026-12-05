@@ -43,3 +43,35 @@ const manifest = JSON.parse(fs.readFileSync('container-code-companion/web/usage-
 assert.equal(manifest.scope,manifest.start_url);
 assert.equal(manifest.display,'standalone');
 for (const icon of manifest.icons) assert.ok(fs.statSync('container-code-companion/web'+icon.src).size);
+
+// Both windows share one stored display preference, including positions of hidden profiles.
+const memory = new Map();
+ctx.localStorage = {getItem:key=>memory.get(key) ?? null, setItem:(key,value)=>memory.set(key,value)};
+const names = ['oculus','ollama','prime'];
+let prefs = ctx.usagePreferences(names);
+assert.equal(Array.from(prefs.order).join(','), names.join(','));
+ctx.setUsageVisibility(prefs,'ollama',false);
+ctx.saveUsagePreferences(prefs);
+prefs = ctx.usagePreferences(['new',...names]);
+assert.equal(Array.from(prefs.order).join(','),'oculus,ollama,prime,new');
+assert.equal(Array.from(prefs.hidden).join(','),'ollama');
+assert.equal(ctx.moveUsageProfile(prefs,'prime','ArrowUp'),1);
+assert.equal(ctx.moveUsageProfile(prefs,'prime','ArrowUp'),0);
+ctx.saveUsagePreferences(prefs);
+assert.equal(Array.from(ctx.usagePreferences(names).order).filter(n=>names.includes(n)).join(','),'prime,ollama,oculus');
+const profiles = {users:Object.fromEntries(names.map(name=>[name,{claude:[],codex:null}]))};
+for(const mini of [false,true]){
+  const html=ctx.usageMarkup(profiles,mini,now,prefs);
+  assert.doesNotMatch(html,/data-usage-profile="ollama"/);
+  assert.ok(html.indexOf('data-usage-profile="prime"')<html.indexOf('data-usage-profile="oculus"'));
+  assert.match(html,/aria-label="Reorder prime"/);
+}
+ctx.setUsageVisibility(prefs,'ollama',true);
+assert.equal(prefs.hidden.length,0);
+
+// In browsers that deny writes but return null for reads, keep edits for the session.
+ctx.localStorage = {getItem:()=>null,setItem:()=>{throw new Error('storage denied');}};
+prefs = ctx.usagePreferences(names);
+ctx.setUsageVisibility(prefs,'prime',false);
+ctx.saveUsagePreferences(prefs);
+assert.ok(ctx.usagePreferences(names).hidden.includes('prime'));

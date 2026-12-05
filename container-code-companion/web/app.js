@@ -127,30 +127,207 @@ function miniProvider(provider, entry, now) {
   return title + '<dl class="usage-windows">'+rows.join('')+'</dl>';
 }
 
-function usageMarkup(data, mini, now) {
-  const entries = Object.entries(data.users);
+const usageStorageKey = 'ccc-usage-display-v1';
+let usageFallback;
+
+function usagePreferences(names) {
+  let stored = usageFallback;
+  try {
+    stored ??= JSON.parse(localStorage.getItem(usageStorageKey) || '{}');
+  } catch { /* Storage may be unavailable in a private window. */ }
+  const strings = value => Array.isArray(value) ? value.filter(n => typeof n === 'string') : [];
+  return {
+    order:[...new Set([...strings(stored?.order), ...names])],
+    hidden:[...new Set(strings(stored?.hidden))]
+  };
+}
+
+function saveUsagePreferences(prefs) {
+  try {
+    const serialized = JSON.stringify(prefs);
+    if (localStorage.getItem(usageStorageKey) !== serialized) localStorage.setItem(usageStorageKey,serialized);
+    usageFallback = undefined;
+  } catch { usageFallback = prefs; }
+}
+
+function setUsageVisibility(prefs, name, visible) {
+  prefs.hidden = prefs.hidden.filter(item => item !== name);
+  if (!visible) prefs.hidden.push(name);
+}
+
+function moveUsageProfile(prefs, name, destination, available = prefs.order) {
+  const visible = prefs.order.filter(n => available.includes(n) && !prefs.hidden.includes(n));
+  const from = visible.indexOf(name);
+  const to = typeof destination === 'number' ? destination : from + (destination === 'ArrowUp' ? -1 : 1);
+  if (from < 0 || to < 0 || to >= visible.length || from === to) return 0;
+  visible.splice(from,1);
+  visible.splice(to,0,name);
+  let index = 0;
+  prefs.order = prefs.order.map(n => visible.includes(n) ? visible[index++] : n);
+  return to + 1;
+}
+
+function usageGrip(name) {
+  return `<button type="button" class="usage-grip" data-grip="${escapeAttribute(name)}"
+    aria-label="Reorder ${escapeAttribute(name)}" aria-describedby="usage-move-help"><span aria-hidden="true">⠿</span></button>`;
+}
+
+function usageMarkup(data, mini, now, prefs = usagePreferences(Object.keys(data.users))) {
+  const entries = prefs.order.filter(name => Object.hasOwn(data.users,name) && !prefs.hidden.includes(name))
+    .map(name => [name,data.users[name]]);
   const updated = data.generated_at ? 'Last updated ' + eastern(data.generated_at) + ' · ' + readingAge(data.generated_at,now) : 'Awaiting first collection';
   let content;
   if (mini) {
     content = entries.map(([name,entry]) => {
       const accounts = entry.claude.length ? entry.claude : [null];
-      return '<section class="usage-profile"><h3>'+escapeHTML(name)+'</h3>'+
+      return '<section class="usage-profile" data-usage-profile="'+escapeAttribute(name)+'"><div class="usage-profile-heading">'+
+        usageGrip(name)+'<h3>'+escapeHTML(name)+'</h3></div>'+
         accounts.map(row => miniProvider('claude',row,now)).join('')+
         miniProvider('codex',entry.codex,now)+'</section>';
     }).join('');
   } else {
     const kinds = [...new Set(entries.flatMap(([,entry]) => usageKinds(entry.codex)))];
-    const rows = entries.flatMap(([name,entry]) => (entry.claude.length ? entry.claude : [null]).map(row => {
+    const groups = entries.map(([name,entry]) => (entry.claude.length ? entry.claude : [null]).map((row,index) => {
       const identity = [row?.account?.email || row?.account?.uuid,row?.account?.org,entry.codex?.plan_type].filter(Boolean).map(escapeHTML).join(' · ');
-      return '<tr><th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>'+
+      const grip = index === 0 ? '<td rowspan="'+Math.max(1,entry.claude.length)+'">'+usageGrip(name)+'</td>' : '';
+      return '<tr>'+grip+'<th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>'+
         ['five_hour','weekly'].map(k => '<td>'+usageMeter(row,k,now,'claude')+'</td>').join('')+
         kinds.map(k => '<td>'+usageMeter(entry.codex,k,now,'codex')+'</td>').join('')+'</tr>';
-    }));
+    }).join(''));
     const headers = ['Profile','Claude 5h','Claude week',...kinds.map(k => 'Codex '+({five_hour:'5h', weekly:'week'}[k] || k+'m'))];
-    content = '<div class="usage-scroll"><table class="usage-table"><thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+    content = '<div class="usage-scroll"><table class="usage-table"><thead><tr><th scope="col"><span class="usage-sr">Reorder</span></th>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead>'+groups.map((rows,i) =>
+      '<tbody data-usage-profile="'+escapeAttribute(entries[i][0])+'">'+rows+'</tbody>').join('')+'</table></div>';
   }
-  return '<div class="usage-readings"><p>'+updated+'</p>'+content+'</div>';
+  return '<div class="usage-readings"><p>'+updated+'</p>'+(entries.length ? content : '<p>No profiles displayed.</p>')+'</div>';
 }
+
+function bindUsageDisplay(body, mini) {
+  body.innerHTML = `<div class="usage-controls">
+    ${mini ? '' : '<button id="usage-popout" class="small-button">Pop out</button>'}
+    <details class="usage-settings"><summary aria-label="Usage display settings" title="Usage display settings">⚙</summary>
+      <div class="usage-options"><fieldset><legend>Show profiles</legend><div data-choices></div></fieldset>
+        <button type="button" class="small-button" data-show-all>Show all</button></div></details></div>
+    <span id="usage-move-help" class="usage-sr">Drag to reorder, or press the Up and Down arrow keys.</span>
+    <span class="usage-sr" role="status" aria-live="polite" aria-atomic="true"></span><div data-usage-list></div>`;
+  const settings = body.querySelector('details');
+  const list = body.querySelector('[data-usage-list]');
+  const choices = body.querySelector('[data-choices]');
+  const status = body.querySelector('[role=status]');
+  let data;
+  let dragging;
+  let available = [];
+
+  function render() {
+    if (!data || dragging) return;
+    const prefs = usagePreferences(available);
+    // Remember discovery order even before the first manual rearrangement.
+    saveUsagePreferences(prefs);
+    const focused = document.activeElement?.dataset || {};
+    const labels = prefs.order.filter(n => available.includes(n)).map(n =>
+      `<label><input type="checkbox" data-visible="${escapeAttribute(n)}" ${prefs.hidden.includes(n) ? '' : 'checked'}> ${escapeHTML(n)}</label>`);
+    choices.innerHTML = labels.join('');
+    list.innerHTML = usageMarkup(data,mini,Date.now()/1000,prefs);
+    if (focused.grip) list.querySelector(`[data-grip="${CSS.escape(focused.grip)}"]`)?.focus({preventScroll:true});
+    if (focused.visible) choices.querySelector(`[data-visible="${CSS.escape(focused.visible)}"]`)?.focus({preventScroll:true});
+  }
+
+  function move(name,destination) {
+    const prefs = usagePreferences(available);
+    const position = moveUsageProfile(prefs,name,destination,available);
+    if (!position) return;
+    saveUsagePreferences(prefs);
+    render();
+    status.textContent = 'Moved '+name+' to position '+position+'.';
+    list.querySelector(`[data-grip="${CSS.escape(name)}"]`)?.focus();
+  }
+
+  settings.addEventListener('change', e => {
+    const input = e.target.closest('[data-visible]');
+    if (!input) return;
+    const prefs = usagePreferences(available);
+    setUsageVisibility(prefs,input.dataset.visible,input.checked);
+    saveUsagePreferences(prefs);
+    render();
+  });
+  settings.querySelector('[data-show-all]').onclick = () => {
+    const prefs = usagePreferences(available);
+    prefs.hidden = [];
+    saveUsagePreferences(prefs);
+    render();
+  };
+  settings.onkeydown = e => {
+    if (e.key === 'Escape') {
+      settings.open = false;
+      settings.querySelector('summary').focus();
+    }
+  };
+  body.querySelector('#usage-popout')?.addEventListener('click', () => window.open(miniPath,'ccc-usage','popup,width=360,height=260'));
+  list.onkeydown = e => {
+    const grip = e.target.closest('[data-grip]');
+    if (!grip || !['ArrowUp','ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    move(grip.dataset.grip,e.key);
+  };
+
+  // Pointer capture keeps the same grip active when a finger leaves its small row.
+  function targetAt(x,y) {
+    const row = document.elementFromPoint(x,y)?.closest('[data-usage-profile]');
+    return row && list.contains(row) ? row : null;
+  }
+  function highlight() {
+    const row = targetAt(dragging.x,dragging.y);
+    if (row === dragging.target) return;
+    dragging.target?.classList.remove('usage-drop-target');
+    dragging.target = row;
+    row?.classList.add('usage-drop-target');
+  }
+  function scrollAtEdge() {
+    if (!dragging || !list.isConnected) return;
+    const edge = 36;
+    const speed = dragging.y < edge ? -8 : dragging.y > innerHeight-edge ? 8 : 0;
+    if (speed) window.scrollBy(0,speed);
+    highlight();
+    dragging.frame = requestAnimationFrame(scrollAtEdge);
+  }
+  list.onpointerdown = e => {
+    const grip = e.target.closest('[data-grip]');
+    if (!grip || dragging || !e.isPrimary || e.button !== 0) return;
+    grip.setPointerCapture(e.pointerId);
+    dragging = {name:grip.dataset.grip,id:e.pointerId,x:e.clientX,y:e.clientY};
+  };
+  list.onpointermove = e => {
+    if (dragging?.id !== e.pointerId) return;
+    dragging.x = e.clientX;
+    dragging.y = e.clientY;
+    if (!dragging.frame) scrollAtEdge();
+  };
+  function finish(e) {
+    if (dragging?.id !== e.pointerId) return;
+    const {name,frame,target} = dragging;
+    cancelAnimationFrame(frame);
+    target?.classList.remove('usage-drop-target');
+    dragging = null;
+    const row = e.type === 'pointerup' && targetAt(e.clientX,e.clientY);
+    if (row && row.dataset.usageProfile !== name) {
+      const prefs = usagePreferences(available);
+      const visible = prefs.order.filter(n => available.includes(n) && !prefs.hidden.includes(n));
+      move(name,visible.indexOf(row.dataset.usageProfile));
+    } else {
+      render();
+    }
+  }
+  list.onpointerup = list.onpointercancel = list.onlostpointercapture = finish;
+  return {
+    update(next) {
+      data = next;
+      available = Object.keys(data.users);
+      render();
+    },
+    render
+  };
+}
+
+let usageDisplay;
 
 async function refreshUsage() {
   const request = ++usageRequest;
@@ -168,8 +345,8 @@ async function refreshUsage() {
     if (request !== usageRequest) return;
     setSignedIn(true);
     const mini = currentSection === 'usage-mini';
-    body.innerHTML = (mini ? '' : '<button id="usage-popout" class="small-button">Pop out</button>') + usageMarkup(data,mini,Date.now()/1000);
-    document.getElementById('usage-popout')?.addEventListener('click', () => window.open(miniPath,'ccc-usage','popup,width=360,height=260'));
+    if (!body.querySelector('[data-usage-list]')) usageDisplay = bindUsageDisplay(body,mini);
+    usageDisplay.update(data);
     if (!usageTimer) usageTimer = setInterval(refreshUsage,60000);
   } catch {
     if (request === usageRequest) body.textContent = 'Usage unavailable. Refresh to retry.';
@@ -4028,6 +4205,13 @@ function escapeAttribute(value) {
 }
 
 loadTheme();
+window.addEventListener('storage', e => {
+  if ((e.key === usageStorageKey || e.key === null) && document.querySelector('[data-usage-list]')) usageDisplay?.render();
+});
+document.addEventListener('pointerdown', e => {
+  const settings = document.querySelector('.usage-settings[open]');
+  if (settings && !settings.contains(e.target)) settings.open = false;
+});
 applyDisplayEffects();
 applyCustomTitle();
 if (location.pathname === miniPath) {

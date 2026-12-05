@@ -2255,3 +2255,40 @@ td {
 @media (prefers-reduced-motion: reduce) {
   .usage-readings, .usage-readings progress { animation: none; transition: none; }
 }
+
+:root {
+  --usage-control-target: 44px;
+  --usage-control-gap: .5rem;
+  --usage-control-focus: 2px;
+}
+.usage-controls, .usage-profile-heading { display: flex; align-items: center; gap: var(--usage-control-gap); }
+.usage-settings { position: relative; }
+.usage-settings summary, .usage-grip {
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--usage-control-target);
+  min-height: var(--usage-control-target);
+  padding: 0;
+  color: inherit;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+.usage-settings summary { list-style: none; }
+.usage-settings summary::-webkit-details-marker { display: none; }
+.usage-grip { border: 0; background: transparent; touch-action: none; user-select: none; cursor: grab; }
+.usage-grip:active { cursor: grabbing; }
+.usage-settings summary:focus-visible, .usage-grip:focus-visible {
+  outline: var(--usage-control-focus) solid currentColor;
+  outline-offset: calc(-1 * var(--usage-control-focus));
+}
+.usage-options {
+  position: absolute; z-index: 2; inset-inline-start: 0;
+  min-width: 10rem; max-width: 65vw; max-height: 65vh; overflow: auto;
+  background: var(--bg); color: var(--text); border: 1px solid var(--text-dim);
+  padding: var(--usage-control-gap);
+}
+.usage-options fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.usage-options label { display: flex; gap: var(--usage-control-gap); align-items: center; overflow-wrap: anywhere; }
+.usage-options input { width: auto; }
+.usage-drop-target { outline: var(--usage-control-focus) dashed var(--usage-secondary); outline-offset: calc(-1 * var(--usage-control-focus)); }
+.usage-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
