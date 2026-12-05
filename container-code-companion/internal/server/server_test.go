@@ -1390,3 +1390,36 @@ func TestClaudeSettingsPostAllAccountsCallsWriterForEach(t *testing.T) {
 		t.Errorf("unexpected order: %v", written)
 	}
 }
+
+func TestUsage(t *testing.T) {
+	const payload = "{\"generated_at\":123,\"users\":{}}\n"
+	for _, tc := range []struct {
+		name          string
+		session, file bool
+		status        int
+		body          string
+	}{
+		{"ReturnsFile", true, true, 200, payload},
+		{"MissingFileReturnsEmpty", true, false, 200, "{\"generated_at\":null,\"users\":{}}"},
+		{"RequiresSession", false, true, 401, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer()
+			srv.usagePath = filepath.Join(t.TempDir(), "usage.json")
+			if tc.file {
+				if err := os.WriteFile(srv.usagePath, []byte(payload), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/usage", nil)
+			if tc.session {
+				req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "test-token"})
+			}
+			res := httptest.NewRecorder()
+			srv.ServeHTTP(res, req)
+			if res.Code != tc.status || (tc.body != "" && res.Body.String() != tc.body) {
+				t.Fatalf("unexpected response %d %q", res.Code, res.Body.String())
+			}
+		})
+	}
+}

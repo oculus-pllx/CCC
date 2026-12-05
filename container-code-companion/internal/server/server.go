@@ -58,6 +58,7 @@ type Config struct {
 }
 
 type Server struct {
+	usagePath           string
 	mux                 *http.ServeMux
 	sessionToken        string
 	username            string
@@ -99,6 +100,7 @@ type Server struct {
 
 func New(config Config) *Server {
 	s := &Server{
+		usagePath:           "/var/lib/ccc/usage/usage.json",
 		mux:                 http.NewServeMux(),
 		sessionToken:        config.SessionToken,
 		username:            config.Username,
@@ -262,6 +264,7 @@ func (s *Server) routes() {
 	s.mux.Handle("/api/claude-settings", s.requireSession(http.HandlerFunc(s.handleClaudeSettings)))
 	s.mux.Handle("/api/github", s.requireSession(http.HandlerFunc(s.handleGitHub)))
 	s.mux.Handle("/api/network-activity", s.requireSession(http.HandlerFunc(s.handleNetworkActivity)))
+	s.mux.Handle("/api/usage", s.requireSession(http.HandlerFunc(s.handleUsage)))
 	s.mux.Handle("/api/notes", s.requireSession(http.HandlerFunc(s.handleNotes)))
 	s.mux.Handle("/api/time-settings", s.requireSession(http.HandlerFunc(s.handleTimeSettings)))
 	s.mux.Handle("/api/tools", s.requireSession(http.HandlerFunc(s.handleTools)))
@@ -686,6 +689,24 @@ func (s *Server) handleNetworkActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, activity)
+}
+
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	data, err := os.ReadFile(s.usagePath)
+	if os.IsNotExist(err) {
+		data = []byte(`{"generated_at":null,"users":{}}`)
+	} else if err != nil || !json.Valid(data) {
+		http.Error(w, "usage unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
 }
 
 func (s *Server) handleNotes(w http.ResponseWriter, r *http.Request) {
