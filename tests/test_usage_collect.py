@@ -72,3 +72,56 @@ class UsageTests(unittest.TestCase):
         self.record()
         (self.home/'.codex/auth.json').write_text('PRIVATE')
         self.assertNotIn('PRIVATE', str(self.codex()))
+
+
+class AlertTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.conf = self.dir/'conf'
+        self.state = self.dir/'state'
+        self.bearer = self.dir/'bearer'
+        self.conf.write_text(f'enabled=true\nbearer_file={self.bearer}\n')
+        self.bearer.touch()
+        self.reading = {'used':94,'resets_at':1796893200,'stale':False}
+        self.usage = {'generated_at':1796800000,'users':{'terminus':{'claude':[{'weekly':self.reading}], 'codex':None}}}
+        self.sent = []
+
+    def run_alerts(self, send=None):
+        collector.run_alerts(self.usage,self.conf,self.state,send or self.sent.append)
+
+    def test_crossing_posts_once(self):
+        self.run_alerts()
+        self.run_alerts()
+        self.assertEqual(self.sent, ['Usage low: terminus Claude weekly 94% used, resets Thu 10 Dec 4:00 AM ET.'])
+
+    def test_reset_posts_recovery(self):
+        self.run_alerts()
+        self.reading.update(used=None, resets_at=1, stale=True)
+        self.run_alerts()
+        self.run_alerts()
+        self.assertEqual(self.sent[1:], ['Usage back: terminus Claude weekly has reset.'])
+
+    def test_stale_never_alerts(self):
+        self.reading['stale'] = True
+        self.run_alerts()
+        self.assertEqual(self.sent, [])
+
+    def test_disabled_is_noop(self):
+        self.bearer.unlink()
+        self.run_alerts()
+        self.conf.write_text('enabled=false')
+        self.run_alerts()
+        self.assertEqual(self.sent, [])
+
+    def test_send_failure_keeps_state(self):
+        import contextlib
+        import io
+        def failed(_):
+            raise OSError('PRIVATE')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.run_alerts(failed)
+        self.assertNotIn('PRIVATE',errors.getvalue())
+        self.run_alerts()
+        self.assertEqual(len(self.sent), 1)

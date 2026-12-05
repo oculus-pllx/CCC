@@ -1,5 +1,10 @@
 #!/usr/bin/python3 -I
 """Collect only account usage windows from CCC-managed profiles."""
+import argparse
+import fcntl
+import hashlib
+import urllib.request
+from zoneinfo import ZoneInfo
 import datetime as dt
 import grp
 import json
@@ -186,8 +191,120 @@ def collect(now):
     return {'generated_at':now,'users':users}
 
 
+def load_conf(path):
+    conf = dict(enabled=False, five_hour_used=75, weekly_used=80, bearer_file='',
+                endpoint='', guild_id='', channel_id='', bot_id='')
+    if path.exists():
+        for line in path.read_text().splitlines():
+            key, sep, value = line.strip().partition('=')
+            if sep and key in conf:
+                conf[key] = value.strip()
+    conf['enabled'] = str(conf['enabled']).lower() == 'true'
+    for key in ('five_hour_used','weekly_used'):
+        conf[key] = int(conf[key])
+        if not 0 <= conf[key] <= 100:
+            raise ValueError('threshold outside percentage range')
+    return conf
+
+
+def transitions(usage, state, conf, now):
+    for name, profile_data in usage['users'].items():
+        for provider in ('claude','codex'):
+            entries = profile_data[provider] if provider == 'claude' else [profile_data[provider]]
+            for entry in filter(None, entries):
+                identity = (entry.get('account') or {}).get('uuid') or entry.get('plan_type') or ''
+                for kind in ('five_hour','weekly'):
+                    reading = entry.get(kind)
+                    if not reading:
+                        continue
+                    key = json.dumps([name,provider,identity,kind],separators=(',',':'))
+                    old = state.get(key, 'ok')
+                    used, reset = reading['used'], reading['resets_at']
+                    label = f"{name} {provider.capitalize()} {kind.replace('five_hour','5-hour')}"
+                    if reset <= now:
+                        new, msg = 'ok', f'Usage back: {label} has reset.'
+                    elif reading['stale'] or used is None:
+                        continue
+                    elif used >= conf[kind+'_used']:
+                        end = dt.datetime.fromtimestamp(reset, ZoneInfo('America/New_York'))
+                        when = end.strftime('%a %d %b %-I:%M %p ET')
+                        new, msg = 'low', f'Usage low: {label} {used}% used, resets {when}.'
+                    else:
+                        new, msg = 'ok', f'Usage back: {label} is at {used}% used.'
+                    if new != old:
+                        yield key, new, msg, reset
+
+
+def evaluate(usage, state, conf, now):
+    updated, messages = state.copy(), []
+    for key, new, message, _ in transitions(usage,state,conf,now):
+        updated[key] = new
+        messages.append(message)
+    return messages, updated
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def post_message(conf, message, request_id):
+    if not conf['endpoint'].startswith('https://'):
+        raise ValueError('HTTPS required')
+    secret = Path(conf['bearer_file']).read_text().strip()
+    if '=' in secret:
+        for line in secret.splitlines():
+            name, _, value = line.removeprefix('export ').partition('=')
+            if name.startswith('PARALLAX_DISCORD_MCP_TOKEN'):
+                secret = value.strip().strip('"').strip("'")
+                break
+    args = {'bot_id':conf['bot_id'], 'guild_id':conf['guild_id'], 'channel_id':conf['channel_id'],
+            'content':message, 'idempotency_key':request_id}
+    body = {'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'discord_send_message','arguments':args}}
+    request = urllib.request.Request(conf['endpoint'], data=json.dumps(body).encode(),
+        headers={'Authorization':'Bearer '+secret, 'Content-Type':'application/json','Accept':'application/json, text/event-stream'})
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+        if response.headers.get_content_type() == 'text/event-stream':
+            payload = next(json.loads(line[5:]) for line in response if line.startswith(b'data:'))
+        else:
+            payload = json.load(response)
+    if 'result' not in payload or payload['result'].get('isError'):
+        raise RuntimeError('message rejected')
+
+
+def run_alerts(usage, conf_path, state_path, send=None):
+    conf = load_conf(conf_path)
+    if not conf['enabled'] or not Path(conf['bearer_file']).is_file():
+        return
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    for key, new, message, reset in transitions(usage,state,conf,usage['generated_at']):
+        try:
+            if send:
+                send(message)
+            else:
+                digest = hashlib.sha256(f'{key}:{new}:{reset}'.encode()).hexdigest()
+                post_message(conf,message,digest)
+        except Exception:
+            print('Usage alert delivery failed. Will retry next collection.', file=sys.stderr)
+            continue
+        state[key] = new
+        write_atomic(state_path,state,0o600)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--conf', type=Path, default=Path('/etc/ccc/usage-alerts.conf'))
+    parser.add_argument('--profile', type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.profile:
+        print(json.dumps(profile(Path(pwd.getpwuid(os.getuid()).pw_dir), args.profile)))
+        return
+    with (STORE/'collect.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        usage = collect(int(time.time()))
+        write_atomic(STORE/'usage.json', usage, 0o644)
+        run_alerts(usage,args.conf,STORE/'alert-state.json')
+
+
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--profile']:
-        print(json.dumps(profile(Path(pwd.getpwuid(os.getuid()).pw_dir), int(sys.argv[2]))))
-    else:
-        write_atomic(STORE/'usage.json', collect(int(time.time())), 0o644)
+    main()
