@@ -991,7 +991,7 @@ func (s *Server) staticHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Path == "/" {
+		if r.URL.Path == "/" || r.URL.Path == "/usage/mini/" {
 			http.ServeFile(w, r, webDir+"/index.html")
 			return
 		}

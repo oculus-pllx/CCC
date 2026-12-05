@@ -2190,3 +2190,19 @@ td {
   cursor: not-allowed;
   opacity: 0.48;
 }
+
+.usage-scroll { overflow-x: auto; }
+.usage-table { width: 100%; border-collapse: collapse; }
+.usage-table th, .usage-table td { text-align: left; padding: .65rem; border-bottom: 1px solid var(--border); }
+.usage-table small, .usage-table progress { display: block; margin-top: .4rem; }
+.usage-table progress { width: 100%; accent-color: var(--accent); }
+.usage-low, .usage-stale { color: var(--text-dim); font-weight: 700; }
+.usage-low { color: #f59e0b; }
+.usage-low progress { accent-color: currentColor; }
+.usage-mini .topbar, .usage-mini .sidebar, .usage-mini .custom-title-row { display: none; }
+.usage-mini .layout { display: block; min-height: auto; }
+.usage-mini .content, .usage-mini .panel { padding: .5rem; }
+.usage-mini .content-heading h2 { font-size: 1rem; }
+.usage-mini .panel { font-size: .8rem; overflow-wrap: anywhere; }
+.usage-mini .panel p { margin: .3rem 0; }
+.mini-line { padding: .35rem 0; border-top: 1px solid var(--border); }

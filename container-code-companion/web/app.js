@@ -1,4 +1,6 @@
 const titles = {
+  usage: 'Usage',
+  'usage-mini': 'Usage',
   overview: 'Overview',
   logs: 'Logs',
   network: 'Network',
@@ -64,6 +66,122 @@ let networkHistory = [];
 let terminalInitialized = false;
 let batchUploadInProgress = false;
 
+let usageTimer;
+let usageRequest = 0;
+const miniPath = '/usage/mini/';
+const easternTime = new Intl.DateTimeFormat('en-US', {
+  timeZone:'America/New_York', weekday:'short', hour:'numeric', minute:'2-digit'
+});
+
+function usageLevel(reading, kind) {
+  if (!reading || reading.used == null) return 'none';
+  if (reading.stale) return 'stale';
+  const threshold = {five_hour:75, weekly:80}[kind];
+  return reading.used >= threshold ? 'low' : 'ok';
+}
+
+function readingAge(seen, now) {
+  const minutes = Math.max(0, Math.floor((now - seen) / 60));
+  return minutes < 60 ? minutes + ' min ago' : Math.floor(minutes / 60) + ' h ago';
+}
+
+function currentReading(entry, kind, now) {
+  const window = entry?.[kind];
+  if (!window) return null;
+  const seen = entry.seen_at ?? window.seen_at;
+  const maxAge = {five_hour:3600, weekly:86400}[kind] ?? Number(kind)*60;
+  return {...window, seen_at:seen, stale:window.stale || now-seen > maxAge,
+    used:window.resets_at <= now ? null : window.used};
+}
+
+function eastern(epoch) {
+  return easternTime.format(epoch * 1000).replace(',', '') + ' ET';
+}
+
+function formatUsageCell(reading, now) {
+  if (!reading) return 'no data';
+  const age = readingAge(reading.seen_at, now);
+  if (reading.used == null || reading.resets_at <= now) return 'reset since last reading · ' + age;
+  return (reading.stale ? 'stale · ' : '') + reading.used + '% used · resets ' + eastern(reading.resets_at) + ' · ' + age;
+}
+
+function usageKinds(entry) {
+  return ['five_hour','weekly', ...Object.keys(entry || {}).filter(key => /^\d+$/.test(key))];
+}
+
+function miniProvider(entry, now) {
+  const parts = [];
+  for (const kind of usageKinds(entry)) {
+    const reading = currentReading(entry,kind,now);
+    if (!reading) continue;
+    const label = {five_hour:'5h', weekly:'wk'}[kind] || kind + 'm';
+    const level = usageLevel(reading,kind);
+    const amount = reading.used == null ? 'reset' : reading.used + '%';
+    parts.push(label + ' ' + amount + (['low','stale'].includes(level) ? ' '+level : ''));
+  }
+  return parts.length ? parts.join(' · ') + ' (' + readingAge(entry.seen_at ?? entry.weekly?.seen_at ?? entry.five_hour?.seen_at,now) + ')' : 'no data';
+}
+
+function formatUsageMiniLine(name, entry, now) {
+  const claude = entry.claude.map(row => [row.account?.email || row.account?.uuid, miniProvider(row,now)].filter(Boolean).join(' '));
+  return name + '  Claude ' + (claude.join(' / ') || 'no data') + ' | Codex ' + miniProvider(entry.codex,now);
+}
+
+function usageCell(entry,kind,now) {
+  const reading = currentReading(entry,kind,now);
+  const level = usageLevel(reading,kind);
+  const bar = Number.isFinite(reading?.used) ? `<progress aria-label="Percent used" max="100" value="${reading.used}"></progress>` : '';
+  const label = {ok:'normal · ',low:'low · '}[level] || '';
+  return `<td class="usage-${level}">${label}${formatUsageCell(reading,now)}${bar}</td>`;
+}
+
+function usageMarkup(data, mini, now) {
+  const entries = Object.entries(data.users);
+  const updated = data.generated_at ? 'Last updated ' + eastern(data.generated_at) + ' · ' + readingAge(data.generated_at,now) : 'Awaiting first collection';
+  let content;
+  if (mini) {
+    content = entries.map(([name,entry]) => {
+      const line = formatUsageMiniLine(name,entry,now);
+      return '<p class="mini-line">' + escapeHTML(line).replace(/\b(low|stale)\b/g,'<strong class="usage-$1">$1</strong>') + '</p>';
+    }).join('');
+  } else {
+    const kinds = [...new Set(entries.flatMap(([,entry]) => usageKinds(entry.codex)))];
+    const rows = entries.flatMap(([name,entry]) => (entry.claude.length ? entry.claude : [null]).map(row => {
+      const identity = [row?.account?.email || row?.account?.uuid,row?.account?.org,entry.codex?.plan_type].filter(Boolean).map(escapeHTML).join(' · ');
+      return '<tr><th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>'+
+        ['five_hour','weekly'].map(k => usageCell(row,k,now)).join('')+
+        kinds.map(k => usageCell(entry.codex,k,now)).join('')+'</tr>';
+    }));
+    const headers = ['Profile','Claude 5h','Claude week',...kinds.map(k => 'Codex '+({five_hour:'5h', weekly:'week'}[k] || k+'m'))];
+    content = '<div class="usage-scroll"><table class="usage-table"><thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+  }
+  return '<p>'+updated+'</p>'+content;
+}
+
+async function refreshUsage() {
+  const request = ++usageRequest;
+  const body = document.getElementById('section-body');
+  try {
+    const response = await fetch('/api/usage',{credentials:'include',cache:'no-store'});
+    if (request !== usageRequest) return;
+    if (response.status === 401) {
+      setSignedIn(false);
+      body.textContent = 'Sign in to view usage.';
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (request !== usageRequest) return;
+    setSignedIn(true);
+    const mini = currentSection === 'usage-mini';
+    body.innerHTML = (mini ? '' : '<button id="usage-popout" class="small-button">Pop out</button>') + usageMarkup(data,mini,Date.now()/1000);
+    document.getElementById('usage-popout')?.addEventListener('click', () => window.open(miniPath,'ccc-usage','popup,width=360,height=260'));
+    if (!usageTimer) usageTimer = setInterval(refreshUsage,60000);
+  } catch {
+    if (request === usageRequest) body.textContent = 'Usage unavailable. Refresh to retry.';
+  }
+}
+
 async function loadHealth() {
   const target = document.getElementById('health');
   try {
@@ -106,6 +224,7 @@ async function fetchWorkstationData() {
 }
 
 async function refresh() {
+  if (currentSection === 'usage-mini' || currentSection === 'usage') return refreshUsage();
   const body = document.getElementById('section-body');
   try {
     body.textContent = 'Loading...';
@@ -198,8 +317,13 @@ function setSignedIn(signedIn) {
   document.getElementById('login-shell').hidden = signedIn;
   document.getElementById('logout-button').hidden = !signedIn;
   document.getElementById('refresh-button').hidden = !signedIn;
-  if (!signedIn) closeMobileNav();
-  if (signedIn) startNetworkBackground();
+  if (!signedIn) {
+    closeMobileNav();
+    clearInterval(usageTimer);
+    usageTimer = null;
+    usageRequest++;
+  }
+  if (signedIn && currentSection !== 'usage-mini') startNetworkBackground();
   else stopNetworkGraph();
 }
 
@@ -210,6 +334,9 @@ function startNetworkBackground() {
 }
 
 function selectSection(section) {
+  clearInterval(usageTimer);
+  usageTimer = null;
+  usageRequest++;
   currentSection = section;
   document.body.classList.toggle('terminal-effects-suppressed', section === 'terminal');
   document.getElementById('section-title').textContent = titles[section] || section;
@@ -268,6 +395,11 @@ function renderSection(section) {
   body.hidden = false;
   termContainer.hidden = true;
 
+  if (section === 'usage' || section === 'usage-mini') {
+    body.textContent = 'Loading usage…';
+    refreshUsage();
+    return;
+  }
   if (!snapshot && section !== 'settings' && section !== 'github' && section !== 'apps' && section !== 'drives') {
     body.textContent = 'Sign in is required before management data is shown.';
     return;
@@ -3904,6 +4036,15 @@ function escapeAttribute(value) {
 loadTheme();
 applyDisplayEffects();
 applyCustomTitle();
+if (location.pathname === miniPath) {
+  currentSection = 'usage-mini';
+  document.body.classList.add('usage-mini');
+  document.getElementById('section-title').textContent = document.title = 'CCC Usage';
+  const manifest = document.createElement('link');
+  manifest.rel = 'manifest';
+  manifest.href = '/usage-manifest.webmanifest';
+  document.head.append(manifest);
+}
 loadHealth();
 refresh();
 document.getElementById('login-panel').addEventListener('submit', login);
