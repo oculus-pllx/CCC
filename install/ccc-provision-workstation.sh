@@ -1078,7 +1078,7 @@ snapshot=$(jq -ce --arg model "$MODEL" '
     then {used: ([0,.used_percentage,100] | sort | .[1] | round), resets_at: .resets_at,
       response_timestamp:(.response_timestamp // $response)}
     else null end;
-  .rate_limits | .response_timestamp as $response | {five_hour:(.five_hour|window($response)),seven_day:(.seven_day|window($response))}
+  (.rate_limits.response_timestamp // .response_timestamp) as $response | .rate_limits | {five_hour:(.five_hour|window($response)),seven_day:(.seven_day|window($response))}
   | select(.five_hour or .seven_day) | . + {seen_at:(now|floor),model:$model}
 ' <<< "$INPUT" 2>/dev/null) || snapshot=""
 if [[ -n "$snapshot" ]]; then
@@ -1088,7 +1088,8 @@ if [[ -n "$snapshot" ]]; then
     ccc-usage-collect --save-claude 2>/dev/null) || merged=""
   [[ -z "$merged" ]] || snapshot=$merged
   USAGE=$(jq -r '
-    def window_label($name;$threshold): select(.) | $name + (.used|tostring) + "%" + (if .used >= $threshold then "!" else "" end);
+    def window_label($name;$threshold): select(.) | $name +
+      (if .resets_at <= now then "stale" else (.used|tostring) + "%" + (if .used >= $threshold then "!" else "" end) end);
     " [" + ([ (.five_hour|window_label("5h:";75)), (.seven_day|window_label("wk:";80)) ] | join(" ")) + "]"
   ' <<< "$snapshot") || USAGE=""
 
