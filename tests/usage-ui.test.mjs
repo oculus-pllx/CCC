@@ -75,3 +75,16 @@ prefs = ctx.usagePreferences(names);
 ctx.setUsageVisibility(prefs,'prime',false);
 ctx.saveUsagePreferences(prefs);
 assert.ok(ctx.usagePreferences(names).hidden.includes('prime'));
+
+for (const mini of [false, true]) {
+  const render = (name, claude, codex) => ctx.usageMarkup({users:{[name]:{claude,codex}}},mini,now);
+  const empty = render('ollama', [], null);
+  assert.match(empty, /no usage data \(Ollama\)/);
+  assert.doesNotMatch(empty, /<progress /);
+  assert.doesNotMatch(render('other', [], null), /Ollama/);
+  const account = {seen_at:now, weekly:window};
+  for (const html of [render('ollama', [account], null), render('ollama', [], account)]) {
+    assert.doesNotMatch(html, /no usage data \(Ollama\)/);
+    assert.match(html, /71% used/);
+  }
+}

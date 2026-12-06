@@ -172,6 +172,10 @@ function usageGrip(name) {
     aria-label="Reorder ${escapeAttribute(name)}" aria-describedby="usage-move-help"><span aria-hidden="true">⠿</span></button>`;
 }
 
+function usageEmptyMessage(name, entry) {
+  return name === 'ollama' && !entry.claude.length && !entry.codex ? 'no usage data (Ollama)' : '';
+}
+
 function usageMarkup(data, mini, now, prefs = usagePreferences(Object.keys(data.users))) {
   const entries = prefs.order.filter(name => Object.hasOwn(data.users,name) && !prefs.hidden.includes(name))
     .map(name => [name,data.users[name]]);
@@ -180,18 +184,21 @@ function usageMarkup(data, mini, now, prefs = usagePreferences(Object.keys(data.
   if (mini) {
     content = entries.map(([name,entry]) => {
       const accounts = entry.claude.length ? entry.claude : [null];
+      const empty = usageEmptyMessage(name, entry);
+      const readings = empty ? '<p>'+empty+'</p>' : accounts.map(row => miniProvider('claude',row,now)).join('')+
+        miniProvider('codex',entry.codex,now);
       return '<section class="usage-profile" data-usage-profile="'+escapeAttribute(name)+'"><div class="usage-profile-heading">'+
-        usageGrip(name)+'<h3>'+escapeHTML(name)+'</h3></div>'+
-        accounts.map(row => miniProvider('claude',row,now)).join('')+
-        miniProvider('codex',entry.codex,now)+'</section>';
+        usageGrip(name)+'<h3>'+escapeHTML(name)+'</h3></div>'+readings+'</section>';
     }).join('');
   } else {
     const kinds = [...new Set(entries.flatMap(([,entry]) => usageKinds(entry.codex)))];
     const groups = entries.map(([name,entry]) => (entry.claude.length ? entry.claude : [null]).map((row,index) => {
       const identity = [row?.account?.email || row?.account?.uuid,row?.account?.org,entry.codex?.plan_type].filter(Boolean).map(escapeHTML).join(' · ');
       const grip = index === 0 ? '<td rowspan="'+Math.max(1,entry.claude.length)+'">'+usageGrip(name)+'</td>' : '';
-      return '<tr>'+grip+'<th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>'+
-        ['five_hour','weekly'].map(k => '<td>'+usageMeter(row,k,now,'claude')+'</td>').join('')+
+      const heading = '<tr>'+grip+'<th scope="row">'+escapeHTML(name)+'<small>'+identity+'</small></th>';
+      const empty = usageEmptyMessage(name, entry);
+      if (empty) return heading+'<td colspan="'+(2+kinds.length)+'">'+empty+'</td></tr>';
+      return heading+['five_hour','weekly'].map(k => '<td>'+usageMeter(row,k,now,'claude')+'</td>').join('')+
         kinds.map(k => '<td>'+usageMeter(entry.codex,k,now,'codex')+'</td>').join('')+'</tr>';
     }).join(''));
     const headers = ['Profile','Claude 5h','Claude week',...kinds.map(k => 'Codex '+({five_hour:'5h', weekly:'week'}[k] || k+'m'))];

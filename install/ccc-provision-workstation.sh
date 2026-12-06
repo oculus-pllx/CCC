@@ -702,6 +702,10 @@ fi
 systemctl daemon-reload 2>/dev/null || true
 rm -rf /usr/share/cockpit/ccc /usr/local/lib/ccc "$CCC_HOME/.ccc/kit-manager"
 
+# TOMLKit preserves comments and unrelated Codex settings during per-user sync.
+# Existing workstations also reach this section through ccc-self-update.
+/usr/bin/python3 -I -c 'import tomlkit' 2>/dev/null || apt-get install -y -qq python3-tomlkit
+
 # ── Agent config sync command ────────────────────────────────────────────────
 cat > /usr/local/bin/ccc-sync-agent-configs << 'AGENTCONFIGSYNCSCRIPT'
 #!/bin/bash
@@ -1321,6 +1325,50 @@ else
 fi
 
 write_claude_baseline
+run_as_user /usr/bin/python3 -I - "$CCC_HOME/.codex/config.toml" <<'CODEXSTATUSLINE'
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+
+import tomlkit
+from tomlkit.exceptions import ParseError
+
+fields = [
+    "model-with-reasoning", "project-name", "run-state", "permissions",
+    "approval-mode", "context-remaining", "five-hour-limit", "weekly-limit",
+    "fast-mode", "task-progress", "git-branch", "current-dir",
+]
+path = Path(sys.argv[1]).resolve()
+try:
+    original = path.read_bytes().decode("utf-8")
+    mode = stat.S_IMODE(path.stat().st_mode)
+except FileNotFoundError:
+    original = ""
+    mode = 0o600
+try:
+    config = tomlkit.parse(original)
+except (ParseError, ValueError):
+    sys.exit(f"Invalid TOML in {path}")
+if "tui" not in config:
+    config["tui"] = tomlkit.table()
+tui = config["tui"]
+if not hasattr(tui, "keys"):
+    sys.exit(f"Expected a tui table in {path}")
+if tui.get("status_line") != fields:
+    tui["status_line"] = fields
+    updated = tomlkit.dumps(config)
+    tomlkit.parse(updated)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        try:
+            out.write(updated.encode("utf-8"))
+            out.flush()
+            os.fchmod(out.fileno(), mode)
+            os.replace(out.name, path)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
+CODEXSTATUSLINE
 write_tmux_config
 write_gh_auth
 copy_managed_file "$OCULUS_CONFIGS_DIR/claude/CLAUDE.md" "$CCC_HOME/.claude/CLAUDE.md" "Claude CLAUDE.md"
