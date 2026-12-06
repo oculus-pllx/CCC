@@ -499,3 +499,13 @@ not only when missing. `ccc-doctor` reports the file and the invoking account's 
 **Trade-off accepted.** A pane can lose one process to the OOM killer and keep running in a half-broken state;
 that is recoverable, a vanished agent session is not. Heavy jobs still belong on their own host or in their own
 scope with a `MemoryMax`.
+
+---
+
+## 2026-12-06 — Account usage belongs in CCC
+
+**Scope.** The owner chose design A. CCC provisions the Claude status line, collects Claude and Codex usage for managed profiles, serves the dashboard and pop-out, and sends opt-in Discord alerts. Profiles belong to the workstation and can be used across projects.
+
+**Display and alerts.** Both views show percent used with a number, a band name, and a color. OK is green below 50%, High is yellow from 50% to under 90%, and Critical is red from 90%. Ordering and hiding are browser preferences. Hidden profiles continue to collect and alert at the configured thresholds, which default to 75% for the five-hour window and 80% for the week.
+
+**Freshness.** Merge Claude readings per account and per window. The newest API response wins. If response timestamps cannot establish the order, prefer the later reset, then the higher percentage for the same reset. Repainting an idle session cannot renew the age of an identical reading or erase an omitted window. Claude readings expire at reset. Codex marks five-hour readings stale after one hour and weekly readings stale after 24 hours. Show reading ages and stale states explicitly. Once a reset passes, clear the old percentage until a new reading arrives.

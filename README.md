@@ -277,6 +277,14 @@ Display effects are local browser preferences. Monitor flicker is enabled by def
 
 ---
 
+### Usage page
+
+Open **Usage** in the dashboard to see Claude and Codex five-hour and weekly limits for each profile. **Pop out** opens the compact view at `/usage/mini/`. Each bar shows the percentage **used**, its reset time in US Eastern time, and the reading’s age. Green **OK** means under 50%, yellow **High** means 50% to under 90%, and red **Critical** means 90% or higher.
+
+Drag the left grip to reorder profiles, or focus it and press ↑ or ↓. Open the gear (**Usage display settings**) to show or hide profiles. Both views share these preferences in the same browser. New members of the `ccc` group appear automatically, visible at the end.
+
+The Claude status line installed by `install/ccc-provision-workstation.sh` records the account’s usage after a response. Every five minutes, the collector combines those snapshots with Codex session readings. Opt-in Discord alerts use separate thresholds in `/etc/ccc/usage-alerts.conf`, defaulting to 75% used for five hours and 80% for the week. Collection and alerts include hidden profiles.
+
 ## Project Status
 
 The original GUI punchlist is implemented and the current build is functional for daily workstation use. The remaining work should come from fresh field-testing notes, not the original cleanup list.
